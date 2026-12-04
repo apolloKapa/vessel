@@ -66,6 +66,8 @@ pub struct Settings {
     pub tab: String,
     pub sort: String,
     pub proton: String,
+    /// installs new GE-Proton releases by itself
+    pub auto_ge: bool,
     pub wine: String,
     pub windows_runner: String,
     pub prefix_root: String,
@@ -139,6 +141,7 @@ pub fn settings() -> Settings {
         tab: get_str(&m, "tab", "library"),
         sort: get_str(&m, "sort", "name"),
         proton: get_str(&m, "proton", ""),
+        auto_ge: get_bool(&m, "auto_ge", true),
         wine: get_str(&m, "wine", ""),
         windows_runner: get_str(&m, "windows_runner", "proton"),
         prefix_root: get_str(&m, "prefix_root", &default_prefix_root()),

@@ -70,7 +70,11 @@ pub struct SettingsDialog {
     tray_ok: bool,
     win_runner: String,
     proton: String,
+    /// the default Proton as it was when the dialog opened: saved only if changed here (the automatic
+    /// GE-Proton check may have moved it meanwhile)
+    proton_open: String,
     protons: Vec<(String, String)>,
+    auto_ge: bool,
     wine: String,
     wines: Vec<(String, String)>,
     prefix_root: String,
@@ -127,7 +131,9 @@ impl SettingsDialog {
             tray_ok: tray_available(),
             win_runner: s.windows_runner.clone(),
             proton: String::new(),
+            proton_open: String::new(),
             protons: vec![],
+            auto_ge: s.auto_ge,
             wine: String::new(),
             wines: vec![],
             prefix_root: s.prefix_root.clone(),
@@ -164,16 +170,22 @@ impl SettingsDialog {
             s,
         };
         d.fill_runners();
+        d.proton_open = d.proton.clone();
         d
     }
 
     fn fill_runners(&mut self) {
         self.protons = runners::proton_versions().into_iter().map(|v| (v.name, v.path)).collect();
+        // "" in settings.json: whichever GE-Proton is newest, so new releases take over by themselves
+        let ge = net::newest_ge();
+        if !ge.is_empty() {
+            self.protons.insert(0, (format!("Newest GE-Proton (now {ge})"), String::new()));
+        }
         if self.protons.is_empty() {
             self.protons.push(("None installed".into(), String::new()));
         }
-        let dp = runners::default_proton(&self.s);
-        self.proton = if self.protons.iter().any(|(_, p)| *p == dp) { dp } else { self.protons[0].1.clone() };
+        let dp = self.s.proton.clone();
+        self.proton = if !dp.is_empty() && self.protons.iter().any(|(_, p)| *p == dp) { dp } else { self.protons[0].1.clone() };
         self.wines = runners::wine_versions().into_iter().map(|v| (v.name, v.path)).collect();
         if self.wines.is_empty() {
             self.wines.push(("None installed".into(), String::new()));
@@ -224,9 +236,6 @@ impl SettingsDialog {
                         self.proton_note = format!("{tag} is installed and is now the default.");
                         self.s.proton = String::new();
                         self.fill_runners();
-                        if let Some((_, p)) = self.protons.iter().find(|(n, _)| *n == tag) {
-                            self.proton = p.clone();
-                        }
                     }
                 }
             }
@@ -320,14 +329,18 @@ impl SettingsDialog {
     }
 
     fn save(&self) {
-        store::save_settings(&[
+        let mut changes: Vec<(&str, Value)> = vec![];
+        if self.proton != self.proton_open {
+            changes.push(("proton", self.proton.clone().into()));
+        }
+        changes.extend([
             ("nsfw_hidden", self.hide_nsfw.into()),
             ("nsfw_key", Value::String(if self.nsfw_key.is_empty() { "Ctrl+Shift+N".into() } else { self.nsfw_key.clone() })),
             ("theme", self.theme.clone().into()),
             ("accent", self.accent.clone().into()),
             ("size", self.size.clone().into()),
             ("windows_runner", self.win_runner.clone().into()),
-            ("proton", self.proton.clone().into()),
+            ("auto_ge", self.auto_ge.into()),
             ("wine", self.wine.clone().into()),
             ("prefix_root", Value::String(if self.prefix_root.trim().is_empty() { store::default_prefix_root() } else { self.prefix_root.trim().into() })),
             ("use_umu", self.use_umu.into()),
@@ -341,6 +354,7 @@ impl SettingsDialog {
             ("sgdb_key", self.sgdb.trim().to_string().into()),
             ("games_root", Value::String(if self.games_root.trim().is_empty() { store::default_games_root() } else { self.games_root.trim().into() })),
         ]);
+        store::save_settings(&changes);
         if self.exe_opener != self.s.exe_opener {
             if let Err(e) = shortcuts::register_opener(self.exe_opener) {
                 eprintln!("vessel: couldn't set up opening .exe files: {e}");
@@ -506,6 +520,12 @@ impl SettingsDialog {
                     }
                 });
                 muted_wrap(ui, t, &self.proton_note);
+            });
+            form_row(ui, t, lw, "", |ui| {
+                check(ui, t, &mut self.auto_ge, "Get new GE-Proton releases by themselves", true).on_hover_text(
+                    "Vessel looks a little after it starts and every 6 hours while it runs (in the tray too), and installs \
+                     each GE-Proton newer than yours (up to 5 at a time). Games set to \"Newest GE-Proton\" use it right away. \
+                     Only once a GE-Proton is installed.");
             });
             form_row(ui, t, lw, "Default Wine", |ui| {
                 let cur = self.wines.iter().find(|(_, p)| *p == self.wine).map(|(n, _)| n.clone()).unwrap_or_default();

@@ -196,6 +196,8 @@ fn run_window(paths: Vec<String>, installer: Option<String>) {
     let wake: Arc<Mutex<Option<egui::Context>>> = Default::default();
     let _ = tray::TARGET.set((tx.clone(), wake.clone()));
     instance::listen(tx, wake.clone());
+    // new GE-Proton releases, a little after start and every few hours (if Settings say so)
+    net::watch_ge(wake.clone());
     let (launcher, lrx) = launcher::Launcher::new();
     let app = Rc::new(RefCell::new(ui::app::VesselApp::new(launcher, lrx, rx, wake.clone())));
     app.borrow_mut().pending_paths = paths;

@@ -409,6 +409,19 @@ impl VesselApp {
                 }
             }
         }
+        // the automatic GE-Proton check (a thread of its own, see net::watch_ge)
+        let ge_status = net::GE_STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((text, _)) = ge_status {
+            self.say(text, 3.0);
+        }
+        let got: Vec<String> = std::mem::take(&mut *net::GE_INSTALLED.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(newest) = got.last() {
+            self.s = store::settings();
+            let default = if self.s.proton.is_empty() { " and is now the default" } else { "" };
+            let text = if got.len() == 1 { format!("{newest} is installed{default}.") }
+                       else { format!("{} are installed; {newest}{}.", got.join(", "), if default.is_empty() { " is the newest" } else { " is now the default" }) };
+            self.say(text, 12.0);
+        }
         self.poll_drop(ctx);
         // timers: the status line, loading rings, the start check, installers
         if self.status_until > 0.0 {

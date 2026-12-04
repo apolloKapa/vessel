@@ -145,6 +145,15 @@ fn download(url: &str, part: &str, size_hint: u64, label: &str, report: Report) 
 pub fn install_proton(source: &str, report: Report) -> Result<String, String> {
     let src = PROTON_SOURCES.iter().find(|p| p.key == source).ok_or("unknown Proton")?;
     let rel = http_json(src.api, &[])?;
+    install_release(src, &rel, report)
+}
+
+/// one install at a time: the button in Settings and the automatic check could pick the same release
+static PROTON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// downloads one release (GitHub/Forgejo release JSON) of a Proton into compatibilitytools.d; returns its name
+fn install_release(src: &ProtonSource, rel: &Value, report: Report) -> Result<String, String> {
+    let _one = PROTON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let assets = rel["assets"].as_array().cloned().unwrap_or_default();
     let name = |a: &Value| a["name"].as_str().unwrap_or("").to_string();
     let archives: Vec<&Value> = assets.iter().filter(|a| name(a).ends_with(src.suffix)).collect();
@@ -186,6 +195,125 @@ pub fn install_proton(source: &str, report: Report) -> Result<String, String> {
     })();
     let _ = fs::remove_file(&part);
     result
+}
+
+pub const GE_LIST: &str = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=20";
+/// the most releases one check downloads (each is about 500 MB, 1.6 GB unpacked)
+const GE_CATCH_UP: usize = 5;
+
+/// the newest GE-Proton on this PC ("" if there's none)
+pub fn newest_ge() -> String {
+    runners::proton_versions().into_iter().map(|v| v.name).find(|n| is_ge(n)).unwrap_or_default()
+}
+
+fn is_ge(name: &str) -> bool {
+    name.to_lowercase().starts_with("ge-proton")
+}
+
+/// the GE-Proton release tags (newest first) newer than `newest`, from a GitHub release list; drafts and
+/// pre-releases left out
+fn newer_ge_tags(list: &Value, newest: &str) -> Vec<String> {
+    let mut tags: Vec<String> = list.as_array().map(|a| a.as_slice()).unwrap_or_default().iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false))
+        .filter_map(|r| r["tag_name"].as_str().map(String::from))
+        .filter(|t| is_ge(t) && util::natural_cmp(t, newest) == std::cmp::Ordering::Greater)
+        .collect();
+    tags.sort_by(|a, b| util::natural_cmp(b, a));
+    tags.dedup();
+    tags
+}
+
+/// every GE-Proton release newer than the newest one on this PC (at most GE_CATCH_UP, oldest first);
+/// nothing when there's no GE-Proton yet (that's the button in Settings). Returns the names installed and
+/// the error that stopped it, if one did
+pub fn install_new_ge(report: Report) -> (Vec<String>, Option<String>) {
+    let newest = newest_ge();
+    if newest.is_empty() {
+        return (vec![], None);
+    }
+    let list = match http_json(GE_LIST, &[]) {
+        Ok(l) => l,
+        Err(e) => return (vec![], Some(e)),
+    };
+    let src = PROTON_SOURCES.iter().find(|p| p.key == "ge").expect("GE-Proton source");
+    let mut tags = newer_ge_tags(&list, &newest);
+    tags.truncate(GE_CATCH_UP);
+    let mut done = vec![];
+    for tag in tags.iter().rev() {
+        let rel = list.as_array().and_then(|a| a.iter().find(|r| r["tag_name"].as_str() == Some(tag)));
+        match rel.map(|r| install_release(src, r, report)) {
+            Some(Ok(name)) => done.push(name),
+            Some(Err(e)) => return (done, Some(format!("{tag}: {e}"))),
+            None => {}
+        }
+    }
+    (done, None)
+}
+
+/// what the automatic GE-Proton check is doing, for the window: (text, fraction) while it downloads
+pub static GE_STATUS: std::sync::Mutex<Option<(String, Option<f32>)>> = std::sync::Mutex::new(None);
+/// what it installed since the window last looked
+pub static GE_INSTALLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// how often Vessel looks for a new GE-Proton while it runs (in the tray too)
+const GE_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// a thread for the life of Vessel: a little after start and every few hours, installs new GE-Proton
+/// releases (Settings → "Get new GE-Proton releases by itself"). A default Proton that was the newest
+/// GE-Proton becomes "newest GE-Proton", so games move on to the new one
+pub fn watch_ge(wake: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        loop {
+            if store::settings().auto_ge {
+                check_ge_once(&wake);
+            }
+            std::thread::sleep(GE_EVERY);
+        }
+    });
+}
+
+fn check_ge_once(wake: &std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>) {
+    let repaint = || {
+        if let Some(c) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.request_repaint();
+        }
+    };
+    let before = newest_ge();
+    let report = |p: Progress| {
+        let s = match p {
+            Progress::Download(done, total, tag) if total > 0 => {
+                (format!("Getting {tag}: {} / {} MB", done >> 20, total >> 20), Some(done as f32 / total as f32))
+            }
+            Progress::Download(done, _, tag) => (format!("Getting {tag}: {} MB", done >> 20), None),
+            Progress::Unpack(tag) => (format!("Unpacking {tag}…"), None),
+            _ => return,
+        };
+        *GE_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+        repaint();
+    };
+    let (done, err) = install_new_ge(&report);
+    *GE_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(e) = err {
+        eprintln!("vessel: getting the new GE-Proton failed: {e}");
+    }
+    if !done.is_empty() {
+        follow_newest_ge(&before);
+        GE_INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    }
+    repaint();
+}
+
+/// a default Proton that's the GE-Proton `old_newest` (picked when it was the newest) turns into
+/// "newest GE-Proton" ("" in settings.json); one picked on purpose (older, or not GE) stays
+pub fn follow_newest_ge(old_newest: &str) {
+    let s = store::settings();
+    if s.proton.is_empty() || old_newest.is_empty() {
+        return;
+    }
+    let cur = runners::proton_label(&util::basename(&s.proton));
+    if cur == old_newest {
+        store::save_settings(&[("proton", Value::String(String::new()))]);
+    }
 }
 
 fn version_tuple(v: &str) -> Vec<u64> {
@@ -257,4 +385,38 @@ pub fn install_winetricks() -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn newer_ge_releases() {
+        let list = json!([
+            {"tag_name": "GE-Proton11-16", "draft": false, "prerelease": false},
+            {"tag_name": "GE-Proton11-15", "draft": false, "prerelease": true},
+            {"tag_name": "GE-Proton11-14", "draft": true, "prerelease": false},
+            {"tag_name": "GE-Proton11-13"},
+            {"tag_name": "GE-Proton11-12"},
+            {"tag_name": "GE-Proton11-9"},
+            {"tag_name": "GE-Proton10-34"},
+            {"tag_name": "7.0rc3-GE-1"},
+        ]);
+        assert_eq!(newer_ge_tags(&list, "GE-Proton11-12"), vec!["GE-Proton11-16", "GE-Proton11-13"]);
+        assert_eq!(newer_ge_tags(&list, "GE-Proton10-34"), vec!["GE-Proton11-16", "GE-Proton11-13", "GE-Proton11-12", "GE-Proton11-9"]);
+        assert!(newer_ge_tags(&list, "GE-Proton11-16").is_empty());
+        assert!(newer_ge_tags(&json!({"message": "API rate limit exceeded"}), "GE-Proton11-12").is_empty());
+    }
+
+    /// the real automatic check, once: `cargo test ge_live -- --ignored --nocapture` (downloads!)
+    #[test]
+    #[ignore]
+    fn ge_live() {
+        println!("newest before: {}", newest_ge());
+        check_ge_once(&Default::default());
+        println!("installed: {:?}", GE_INSTALLED.lock().unwrap());
+        println!("newest after: {}, default proton setting: {:?}", newest_ge(), store::settings().proton);
+    }
 }

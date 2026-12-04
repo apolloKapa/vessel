@@ -1,6 +1,6 @@
 [package]
 name = "vessel"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 description = "A launcher for the games and apps you have outside Steam, for Linux"
 license = "MIT"
